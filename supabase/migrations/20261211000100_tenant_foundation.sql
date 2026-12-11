@@ -1,5 +1,8 @@
 -- Eizora ERP Studio: tenant and identity foundation
--- This migration is committed for review. It has NOT been applied to a Supabase project.
+-- Committed for review; this migration has NOT been applied to a Supabase project.
+
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
 
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -44,71 +47,48 @@ create table if not exists public.audit_events (
 create index if not exists audit_events_company_created_idx
   on public.audit_events (company_id, created_at desc);
 
--- Company creation is atomic: the caller becomes the first owner.
--- The function is intentionally narrow and checks auth.uid() itself.
-create or replace function public.create_company(
-  company_name text,
-  company_country_code text default 'PK',
-  company_currency text default 'PKR',
-  company_timezone text default 'Asia/Karachi'
-)
-returns uuid
+-- This trigger runs in a private schema. A new company and its first owner
+-- membership are created atomically without exposing a SECURITY DEFINER RPC.
+create or replace function private.on_company_created()
+returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
-declare
-  new_company_id uuid;
-  caller_id uuid := auth.uid();
 begin
-  if caller_id is null then
-    raise exception 'Authentication required' using errcode = '28000';
+  if auth.uid() is null or new.created_by <> auth.uid() then
+    raise exception 'Company creator must be the authenticated user' using errcode = '42501';
   end if;
-
-  if company_name is null or length(trim(company_name)) not between 2 and 160 then
-    raise exception 'Company name must be between 2 and 160 characters' using errcode = '22023';
-  end if;
-
-  if company_country_code !~ '^[A-Z]{2}$' then
-    raise exception 'Country code must be a two-letter uppercase ISO code' using errcode = '22023';
-  end if;
-
-  if company_currency !~ '^[A-Z]{3}$' then
-    raise exception 'Currency must be a three-letter uppercase code' using errcode = '22023';
-  end if;
-
-  insert into public.companies (name, country_code, base_currency, timezone, created_by)
-  values (trim(company_name), company_country_code, company_currency, company_timezone, caller_id)
-  returning id into new_company_id;
 
   insert into public.company_memberships (company_id, user_id, role, status)
-  values (new_company_id, caller_id, 'owner', 'active');
+  values (new.id, new.created_by, 'owner', 'active');
 
   insert into public.audit_events (company_id, actor_user_id, action, entity_type, entity_id)
-  values (new_company_id, caller_id, 'company.created', 'company', new_company_id);
+  values (new.id, new.created_by, 'company.created', 'company', new.id);
 
-  return new_company_id;
+  return new;
 end;
 $$;
 
-revoke all on function public.create_company(text, text, text, text) from public;
-revoke all on function public.create_company(text, text, text, text) from anon;
-grant execute on function public.create_company(text, text, text, text) to authenticated;
+revoke all on function private.on_company_created() from public, anon, authenticated;
 
--- RLS is enabled on every table in the exposed public schema.
+drop trigger if exists companies_after_insert on public.companies;
+create trigger companies_after_insert
+  after insert on public.companies
+  for each row execute function private.on_company_created();
+
 alter table public.profiles enable row level security;
 alter table public.companies enable row level security;
 alter table public.company_memberships enable row level security;
 alter table public.audit_events enable row level security;
 
--- Keep browser grants narrow. Row policies provide the tenant boundary.
 revoke all on table public.profiles from anon, authenticated;
 revoke all on table public.companies from anon, authenticated;
 revoke all on table public.company_memberships from anon, authenticated;
 revoke all on table public.audit_events from anon, authenticated;
 
 grant select, insert, update on table public.profiles to authenticated;
-grant select on table public.companies to authenticated;
+grant select, insert on table public.companies to authenticated;
 grant select on table public.company_memberships to authenticated;
 grant select on table public.audit_events to authenticated;
 
@@ -127,6 +107,11 @@ create policy "Users can update their own profile"
   to authenticated
   using ((select auth.uid()) = id)
   with check ((select auth.uid()) = id);
+
+create policy "Users can create companies for themselves"
+  on public.companies for insert
+  to authenticated
+  with check ((select auth.uid()) = created_by);
 
 create policy "Company members can read their companies"
   on public.companies for select
